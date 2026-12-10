@@ -445,6 +445,10 @@ pub(crate) mod linux {
             file.metadata().map(|info| Self::new(&info))
                 .map_err(|_| failure("identity_mismatch"))
         }
+        fn descriptor(self) -> Value {
+            json!({"device":self.device,"inode":self.inode,"length":self.length,
+                "mtime":self.mtime,"ctime":self.ctime,"permissions":self.permissions,"links":self.links})
+        }
     }
     struct ExecutableComparison {
         // Keep the installation object open, including negative results, so an
@@ -577,7 +581,7 @@ pub(crate) mod linux {
         comparison: Option<ExecutableComparison>,
         comparison_bytes: u64,
         // Explicit rebind review is a frozen observation, not a migration.
-        reviewed: Option<ExecutableStamp>,
+        reviewed: Option<(ExecutableStamp, ExecutableStamp)>,
     }
     pub(crate) struct DaemonPin {
         pub(crate) path: PathBuf,
@@ -598,18 +602,41 @@ pub(crate) mod linux {
                 return Err(failure("identity_mismatch"));
             }
             let file = running_executable(pid)?;
-            let binary = verified_executable(&file)?;
-            let identity = identity_at(pid, &path, &binary)?;
             let executable_info = file.metadata().map_err(|_| failure("identity_mismatch"))?;
+            executable_metadata(&executable_info)?;
+            let running = ExecutableStamp::new(&executable_info);
+            let name = executable_name(&file)?;
+            let mut comparison = None;
+            let mut remaining = COMPARISON_BYTES;
+            let binary = if name.file_name().and_then(|v| v.to_str()) == Some("tern") {
+                verified_executable(&file)?
+            } else {
+                // A process observation supplies a candidate path, not trust.
+                // Only a safe canonical installation in the same directory,
+                // byte-for-byte equal to the retained running FD, can authenticate it.
+                let argv = command_line(pid)?;
+                let binary = executable_path(argv.first().ok_or_else(|| failure("identity_mismatch"))?, 1)?;
+                if name.parent() != binary.parent() {
+                    return Err(failure("identity_mismatch"));
+                }
+                if !equivalent_installation(&file, running, &binary, &mut comparison, &mut remaining,
+                    Instant::now() + UPDATE_WAIT, &mut |_| interrupted())?
+                {
+                    return Err(failure("identity_mismatch"));
+                }
+                binary
+            };
+            let identity = identity_at(pid, &path, &binary)?;
+            let reviewed = comparison.as_ref().map(|c| (c.running_stamp, c.installed_stamp));
             let pin = Self {
                 executable: RefCell::new(ExecutablePin {
                     file,
                     identity: identity.clone(),
                     permissions: (executable_info.uid(), executable_info.gid(), executable_info.mode()),
                     deadline: None,
-                    comparison: None,
-                    comparison_bytes: COMPARISON_BYTES,
-                    reviewed: None,
+                    comparison,
+                    comparison_bytes: remaining,
+                    reviewed,
                 }),
                 identity,
                 pid,
@@ -858,7 +885,7 @@ pub(crate) mod linux {
             if name.parent() != binary.parent() {
                 return Err(failure("identity_mismatch"));
             }
-            if held.reviewed.is_some_and(|stamp| {
+            if held.reviewed.is_some_and(|(stamp, _)| {
                 stamp != ExecutableStamp::new(&running)
                     || stamp != ExecutableStamp::new(&previous)
                     || current != held.identity
@@ -871,7 +898,7 @@ pub(crate) mod linux {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(_) => return Err(failure("security_error")),
             };
-            if held.reviewed.is_some_and(|stamp| {
+            if held.reviewed.is_some_and(|(_, stamp)| {
                 installed.as_ref().is_none_or(|info| ExecutableStamp::new(info) != stamp)
             }) {
                 return Err(failure("identity_mismatch"));
@@ -885,7 +912,7 @@ pub(crate) mod linux {
                 }
                 let deadline = *held.deadline.get_or_insert_with(|| Instant::now() + UPDATE_WAIT);
                 if Instant::now() >= deadline { return Err(failure("identity_mismatch")); }
-                if installed.is_some() && self.gateway_identity.is_some() {
+                if installed.is_some() && (self.gateway_identity.is_some() || held.reviewed.is_some()) {
                     let ExecutablePin { file, comparison, comparison_bytes, .. } = &mut *held;
                     equivalent = equivalent_installation(
                         file, ExecutableStamp::new(&previous), binary, comparison,
@@ -1551,10 +1578,8 @@ pub(crate) mod linux {
             65536,
         )?;
         native_tree(&native)?;
-        let fingerprint = response["fingerprint"]
-            .as_str()
-            .ok_or_else(|| failure("protocol_error"))?;
-        common::fingerprint(fingerprint).map_err(|_| failure("protocol_error"))?;
+        let fingerprint = common::host_fingerprint(&response, request.get("gateway_fingerprint").and_then(Value::as_str))
+            .map_err(|_| failure("identity_mismatch"))?;
         if request
             .get("gateway_fingerprint")
             .is_some_and(|v| v != fingerprint)
@@ -1802,13 +1827,13 @@ pub(crate) mod linux {
         }
         Ok((json!(files), digests))
     }
-    fn existing_fingerprint(pin: &DaemonPin, state: &Path, private: bool) -> Result<(String, Value)> {
+    fn existing_fingerprint(pin: &DaemonPin, state: &Path, private: bool, expected: &str) -> Result<(String, Value)> {
         // Never invoke host-key for absent, empty, linked, or unsafe files.
         // The existing native command remains the authority for key/cert format.
         let before = identity_files(state, private)?;
         let response = pin.capture(&["remote".into(), "host-key".into(), "--state-dir".into(), state.to_str().ok_or_else(|| failure("security_error"))?.into()], None, 65536)?;
-        let fingerprint = response["fingerprint"].as_str().ok_or_else(|| failure("protocol_error"))?;
-        common::fingerprint(fingerprint).map_err(|_| failure("protocol_error"))?;
+        let fingerprint = common::host_fingerprint(&response, Some(expected))
+            .map_err(|_| failure("identity_mismatch"))?;
         if identity_files(state, private)? != before {
             return Err(failure("identity_mismatch"));
         }
@@ -1819,8 +1844,14 @@ pub(crate) mod linux {
         let socket = request["daemon_socket"].as_str().unwrap();
         validate_rebind_record(old, socket)?;
         let pin = DaemonPin::new(socket)?;
-        let reviewed = ExecutableStamp::read(&pin.executable.borrow().file)?;
-        pin.executable.borrow_mut().reviewed = Some(reviewed);
+        let (reviewed, installed) = {
+            let held = pin.executable.borrow();
+            let running = ExecutableStamp::read(&held.file)?;
+            let binary = Path::new(pin.identity["executable_path"].as_str().ok_or_else(|| failure("identity_mismatch"))?);
+            let installed = ExecutableStamp::read(&installed_executable(binary)?)?;
+            (running, installed)
+        };
+        pin.executable.borrow_mut().reviewed = Some((reviewed, installed));
         let new = pin.record();
         validate_rebind_record(&new, socket)?;
         if old == &new || old["executable_path"] != new["executable_path"] {
@@ -1837,8 +1868,8 @@ pub(crate) mod linux {
         // Validate both existing identities before either native command runs.
         identity_files(&native, true)?;
         identity_files(&original, false)?;
-        let (gateway_fingerprint, gateway_files) = existing_fingerprint(&pin, &native, true)?;
-        let (original_fingerprint, original_files) = existing_fingerprint(&pin, &original, false)?;
+        let (gateway_fingerprint, gateway_files) = existing_fingerprint(&pin, &native, true, request["gateway_fingerprint"].as_str().unwrap())?;
+        let (original_fingerprint, original_files) = existing_fingerprint(&pin, &original, false, request["original_fingerprint"].as_str().unwrap())?;
         if gateway_fingerprint != request["gateway_fingerprint"]
             || original_fingerprint != request["original_fingerprint"]
             || identity_files(&native, true)?.0 != gateway_files
@@ -1850,11 +1881,8 @@ pub(crate) mod linux {
         if pin.record() != new {
             return Err(failure("identity_mismatch"));
         }
-        let executable = json!({
-            "device":reviewed.device,"inode":reviewed.inode,"length":reviewed.length,
-            "mtime":reviewed.mtime,"ctime":reviewed.ctime,
-            "permissions":reviewed.permissions,"links":reviewed.links,
-        });
+        let mut executable = reviewed.descriptor();
+        executable["installed"] = installed.descriptor();
         let review = json!({"version":1,"state_dir":directory,"request":request,"old_identity":old,"new_identity":new,"gateway_fingerprint":gateway_fingerprint,"identity_files":{"gateway":gateway_files,"original":original_files,"executable":executable},"backup_path":rebind_backup(directory, old)?});
         Ok((review, pin))
     }
@@ -2417,6 +2445,84 @@ pub(crate) mod linux {
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.0);
             }
+        }
+        struct ReviewDaemon {
+            fixture: RebindFixture,
+            child: OwnedChild,
+            binary: PathBuf,
+            renamed: PathBuf,
+            socket: PathBuf,
+        }
+        impl ReviewDaemon {
+            fn new() -> Self {
+                use std::os::unix::fs::PermissionsExt;
+                let fixture = RebindFixture::new();
+                let python = Command::new("python3").args(["-c", "import os,sys; print(os.path.realpath(sys.executable))"])
+                    .output().unwrap();
+                assert!(python.status.success());
+                let binary = fixture.0.join("tern");
+                fs::copy(std::str::from_utf8(&python.stdout).unwrap().trim(), &binary).unwrap();
+                fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+                let socket = fixture.0.join("daemon.sock");
+                let renamed = fixture.0.join(".tern.old-test");
+                let script = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[-1])\ns.listen(16)\nwhile True:\n c,_=s.accept();c.close()";
+                let mut command = Command::new(&binary);
+                command.args(["-c", script, "daemon", "--socket", socket.to_str().unwrap()])
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                let mut child = OwnedChild::spawn(command).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !socket.exists() {
+                    assert!(child.0.try_wait().unwrap().is_none(), "fixture daemon exited");
+                    assert!(Instant::now() < deadline, "fixture daemon did not listen");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                // This is the real executable/file-object transition after an update.
+                fs::rename(&binary, &renamed).unwrap();
+                fs::copy(&renamed, &binary).unwrap();
+                Self { fixture, child, binary, renamed, socket }
+            }
+        }
+        impl Drop for ReviewDaemon {
+            fn drop(&mut self) {
+                let _ = self.child.0.kill();
+                let _ = self.child.0.wait();
+            }
+        }
+        #[test]
+        fn renamed_daemon_review_preserves_reboot_and_file_boundaries() {
+            use std::io::Write;
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let daemon = ReviewDaemon::new();
+            let pin = DaemonPin::new(daemon.socket.to_str().unwrap()).unwrap();
+            assert_eq!(pin.identity["executable_path"], json!(daemon.binary));
+            assert!(pin.check(true).is_ok());
+            let mut old = pin.record();
+            old["boot_id"] = json!("00000000-0000-4000-8000-000000000001");
+            old["pid"] = json!(1_000_000);
+            old["start_time"] = json!("1");
+            common::atomic_json(&daemon.fixture.0.join("daemon-identity.json"), &old).unwrap();
+            assert!(pin.persist(&daemon.fixture.0, None).is_err(), "discovery must not accept a restarted daemon implicitly");
+            assert_eq!(rebind_pin(&daemon.fixture.0).unwrap(), old);
+            // Frozen discovery cannot quietly accept a new inode, even with equal bytes.
+            fs::remove_file(&daemon.binary).unwrap();
+            fs::copy(&daemon.renamed, &daemon.binary).unwrap();
+            assert!(pin.check(true).is_err());
+            let fresh = DaemonPin::new(daemon.socket.to_str().unwrap()).unwrap();
+            // Replacing the canonical installation with unequal bytes must be
+            // refused; no need to modify a running executable (ETXTBSY on Linux).
+            let mut changed = OpenOptions::new().write(true).open(&daemon.binary).unwrap();
+            changed.write_all(b"changed").unwrap();
+            changed.sync_all().unwrap();
+            assert!(fresh.check(true).is_err());
+            assert!(DaemonPin::new(daemon.socket.to_str().unwrap()).is_err());
+            // Equal pathname or permissive access is not proof of executable identity.
+            fs::remove_file(&daemon.binary).unwrap();
+            symlink(&daemon.renamed, &daemon.binary).unwrap();
+            assert!(DaemonPin::new(daemon.socket.to_str().unwrap()).is_err());
+            fs::remove_file(&daemon.binary).unwrap();
+            fs::copy(&daemon.renamed, &daemon.binary).unwrap();
+            fs::set_permissions(&daemon.binary, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(DaemonPin::new(daemon.socket.to_str().unwrap()).is_err());
         }
         #[test]
         fn rebind_review_never_creates_missing_state_or_lock() {

@@ -154,6 +154,7 @@ pub async fn discover(
     selected: Option<&str>,
     excluded_state_dirs: &[String],
     daemon_socket: Option<&str>,
+    expected_fingerprint: Option<&str>,
 ) -> Result<Value> {
     if selected.is_some_and(|id| !candidate_id(id)) || excluded_state_dirs.len() > 64 {
         return Err(failure("protocol_error"));
@@ -164,9 +165,10 @@ pub async fn discover(
     if let Some(socket) = daemon_socket {
         common::safe_absolute(socket).map_err(|_| failure("security_error"))?;
     }
+    if let Some(pin) = expected_fingerprint { common::fingerprint(pin)?; }
     let endpoint = resolve(alias).await?;
     let helper = crate::gateway::deploy(alias, &endpoint).await?;
-    let request = json!({"target_host":endpoint["host"],"candidate_id":selected,"excluded_state_dirs":excluded_state_dirs,"inventory":true,"daemon_socket":daemon_socket});
+    let request = json!({"target_host":endpoint["host"],"candidate_id":selected,"excluded_state_dirs":excluded_state_dirs,"inventory":true,"daemon_socket":daemon_socket,"expected_fingerprint":expected_fingerprint});
     let input = serde_json::to_vec(&request).map_err(|_| failure("protocol_error"))?;
     let command = format!("{} remote discover", common::shell_quote(&helper));
     let output = common::run(
@@ -501,6 +503,7 @@ pub(crate) mod linux {
             "original_state_dir",
             "daemon_socket",
             "target_port",
+            "expected_fingerprint",
         ];
         if object.keys().any(|name| !allowed.contains(&name.as_str())) {
             return Err(failure("protocol_error"));
@@ -509,6 +512,9 @@ pub(crate) mod linux {
             .as_str()
             .ok_or_else(|| failure("protocol_error"))?;
         public_ipv4(host)?;
+        let expected_fingerprint = request.get("expected_fingerprint").filter(|v| !v.is_null())
+            .map(|v| v.as_str().ok_or_else(|| failure("protocol_error"))).transpose()?;
+        if let Some(pin) = expected_fingerprint { common::fingerprint(pin).map_err(|_| failure("protocol_error"))?; }
         let selected = match request.get("candidate_id") {
             None | Some(Value::Null) => None,
             Some(Value::String(id)) if candidate_id(id) => Some(id.as_str()),
@@ -702,10 +708,8 @@ pub(crate) mod linux {
             None,
             65536,
         )?;
-        let fingerprint = identity["fingerprint"]
-            .as_str()
-            .ok_or_else(|| failure("protocol_error"))?;
-        common::fingerprint(fingerprint).map_err(|_| failure("identity_mismatch"))?;
+        let fingerprint = common::host_fingerprint(&identity, expected_fingerprint)
+            .map_err(|_| failure("identity_mismatch"))?;
         if original_files(&service.state)? != files
             || secure::process_stat(service.pid)?.0 != service.start
             || secure::command_line(service.pid)? != service.argv

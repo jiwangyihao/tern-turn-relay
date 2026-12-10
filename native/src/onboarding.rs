@@ -283,7 +283,9 @@ async fn discover(paths: &Paths, request: &Value) -> Result<Value> {
             .filter(|old| old["ssh_destination"] == alias)
             .and_then(|old| old["gateway"]["daemon_socket"].as_str())
     });
-    let remote = crate::discovery::discover(alias, selected, &excluded, saved_socket).await?;
+    let expected_pin = previous.as_ref().filter(|old| old["ssh_destination"] == alias)
+        .and_then(|old| old["target"]["fingerprint"].as_str());
+    let remote = crate::discovery::discover(alias, selected, &excluded, saved_socket, expected_pin).await?;
     if remote.get("candidates").is_some() {
         return inventory(&remote);
     }
@@ -375,7 +377,7 @@ async fn rebind(paths: &Paths, request: &Value, apply: bool) -> Result<Value> {
     let alias = text(&config, "ssh_destination")?;
     let socket = remote_path(&config["gateway"], "daemon_socket")?;
     let excluded = vec![format!("{}/native", remote_path(&config["gateway"], "state_dir")?)];
-    let remote = crate::discovery::discover(alias, None, &excluded, Some(socket)).await?;
+    let remote = crate::discovery::discover(alias, None, &excluded, Some(socket), config["target"]["fingerprint"].as_str()).await?;
     if remote.get("candidates").is_some()
         || remote["host"] != config["target"]["host"]
         || remote["user"] != config["target"]["user"]

@@ -151,6 +151,25 @@ pub fn fingerprint(value: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// Tern may report a new protocol identity alongside the original certificate.
+/// Existing connections select only the identity already pinned by their caller.
+pub fn host_fingerprint<'a>(identity: &'a Value, expected: Option<&str>) -> Result<&'a str> {
+    let primary = identity["fingerprint"].as_str().ok_or_else(input_error)?;
+    fingerprint(primary)?;
+    let legacy = identity.get("legacy_fingerprint")
+        .map(|value| value.as_str().ok_or_else(input_error)).transpose()?;
+    if let Some(value) = legacy { fingerprint(value)?; }
+    match expected {
+        None => Ok(primary),
+        Some(pin) => {
+            fingerprint(pin)?;
+            if pin == primary { Ok(primary) }
+            else if let Some(value) = legacy.filter(|value| *value == pin) { Ok(value) }
+            else { Err(Error::new("identity_mismatch", "The service did not present its pinned identity.")) }
+        }
+    }
+}
 #[cfg(unix)]
 fn cname(value: &OsStr) -> Result<CString> {
     CString::new(value.as_bytes()).map_err(|_| path_error())
@@ -1016,6 +1035,20 @@ pub fn public_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dual_protocol_identity_preserves_only_the_requested_pin() {
+        let old = format!("SHA256:{}", "A".repeat(43));
+        let new = format!("SHA256:{}A", "B".repeat(42));
+        let other = format!("SHA256:{}A", "C".repeat(42));
+        let response = json!({"fingerprint":new,"legacy_fingerprint":old});
+        assert_eq!(host_fingerprint(&response, None).unwrap(), new);
+        assert_eq!(host_fingerprint(&response, Some(&new)).unwrap(), new);
+        assert_eq!(host_fingerprint(&response, Some(&old)).unwrap(), old);
+        assert!(host_fingerprint(&response, Some(&other)).is_err());
+        assert!(host_fingerprint(&json!({"fingerprint":new}), Some(&old)).is_err());
+        assert!(host_fingerprint(&json!({"fingerprint":new,"legacy_fingerprint":false}), Some(&new)).is_err());
+        assert!(host_fingerprint(&json!({"fingerprint":"bad","legacy_fingerprint":old}), Some(&old)).is_err());
+    }
     #[test]
     fn rejects_option_confusion() {
         assert!(Options::parse(

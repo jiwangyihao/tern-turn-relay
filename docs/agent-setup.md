@@ -70,6 +70,8 @@ Windows 信任现有 Tern 插件环境：不要求收紧宿主或普通数据目
 仅在用户明确授权接受已重启的 daemon 时使用。先 `relay stop` 撤销恢复意图，再调用 `onboarding rebind-review --data-dir DATA --package-dir PACKAGE`，stdin 为 `{}`。完整展示返回的 `review`：原服务与网关指纹、旧新进程身份、socket、文件身份和旧绑定备份路径。
 
 获授权后调用 `onboarding rebind-apply`，stdin 为 `{"review":完整原样对象,"confirm":true}`。不得自行拼改审核对象。后端重新验证配置摘要、原服务、当前 daemon 和身份文件，并要求旧 daemon 已退出；审核变化、活动网关、不安全权限或未知身份均拒绝。旧绑定安全备份后才原子替换；成功不会自动连接，需显式 start 并验证实际 Host。保留原证书、凭据与 SSH 配置，不删除旧 pin 绕过失败。
+发现与审核可认证 Tern 更新改名后仍在运行的程序，但必须与同目录的规范安装文件逐字节相同。审核同时记录并冻结两份可执行文件元数据；路径、inode、内容或权限变化都拒绝应用。此认证不写入 daemon 绑定，跨重启仍须明确确认。
+
 
 - 交付记录版本、CI/真实场景证据、安装路径、仍在运行的进程及保留资源，不公开私有配置或会话密钥。
 
