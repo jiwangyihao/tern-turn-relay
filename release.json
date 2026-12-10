@@ -1,26 +1,26 @@
 {
   "schema": 1,
-  "version": "0.5.25",
+  "version": "0.5.26",
   "assets": {
     "tern-turn-relay-darwin-arm64": {
-      "sha256": "6dbceb7e98c16148db55b15f58e083b11bb1e2eb5ae61a5f7abb5971caa3ed2b",
-      "size": 4180832
+      "sha256": "4da527ec3f8d1ac56e366b755b0fb780254b33ed3960c915124ef972cc913226",
+      "size": 4197216
     },
     "tern-turn-relay-darwin-x86_64": {
-      "sha256": "136ea7bb20fa634b8380ff5a7d6ac3f9b77475961e6a4337e6e6015c03526ce7",
-      "size": 4464120
+      "sha256": "d33aa608242b95b0bd03d04b4f373709931dee740fbb9a02cf67444478cfb0c7",
+      "size": 4464440
     },
     "tern-turn-relay-linux-arm64": {
-      "sha256": "1644a0585783e9c2aaaf997f0c56ce008d4ec0f8e67096fd2d5c27156bac0c91",
+      "sha256": "f47ce371dd562170684c9d9b7fdc05c508554b86284e649e3873c805c2fc5c7e",
       "size": 4462240
     },
     "tern-turn-relay-linux-x86_64": {
-      "sha256": "4f3a03bb493008a63bedb65a244c054208b93aceb990fa6b77941cda64333ead",
-      "size": 5179600
+      "sha256": "57130db8b773090b061072492635f58419cf94496bfb7f49ccc1aae59a89058a",
+      "size": 5187792
     },
     "tern-turn-relay-windows-x86_64.exe": {
-      "sha256": "341bc4a29889ff8b921510bc68888407649f0a0810144dc79393591245a5f4cf",
-      "size": 5459456
+      "sha256": "17f1e7d22936a4fbc0e1b23471fa4e0a20312158d6a640a10c666f0c5f4caf81",
+      "size": 5460992
     }
   }
 }
